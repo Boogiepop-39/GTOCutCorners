@@ -4,6 +4,19 @@
 
 > 代码由 AI 生成并持续维护，未经完整人工审核。请在任意游戏阶段自行评估坏档风险。
 
+## 下载安装（Release）
+
+已构建好的 jar 直接从 GitHub Releases 下载，**不需要自己构建**：
+
+- Release 页面：[v1.5.0-beta](https://github.com/Boogiepop-39/GTOCutCorners/releases/tag/v1.5.0-beta)
+- 直接下载：[gtocutcorners-1.5.0-beta.jar](https://github.com/Boogiepop-39/GTOCutCorners/releases/download/v1.5.0-beta/gtocutcorners-1.5.0-beta.jar)
+
+把下载到的 `gtocutcorners-1.5.0-beta.jar` 原样放进实例的 `minecraft\mods\` 后启动游戏即可。
+
+- 文件大小：121,703 字节
+- SHA-256：`2120A1DFB6330114D7DE60D238FAA6CBCD724986D53387E0377AA894B10AE1DC`
+- 该附件就是开发机上构建并部署到 dev38 的原始 jar（本机文件名为 `!0000_gtocutcorners-1.5.0-beta.jar`），发布时只改了下载文件名，字节未变，也没有重新构建。
+
 ## 版本对应
 
 | GTOCutCorners | 适用 GTO | 说明 |
