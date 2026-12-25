@@ -566,9 +566,14 @@ static void redefine_loaded_classes(JNIEnv* env) {
 
 /* ======================== JNI export ======================== */
 
-JNIEXPORT void JNICALL Java_com_gtocutcorners_GTOCutCorners_nativeInitJVMTI(JNIEnv* env, jclass c, jint divisor) {
-    (void) c;
+JNIEXPORT jboolean JNICALL Java_com_gtocutcorners_GTOCutCorners_nativeInitJVMTI(JNIEnv* env, jclass c, jint divisor) {
+    (void) env; (void) c;
     g_divisor = (int) divisor;
     jvmti_log("=== nativeInitJVMTI divisor=%d ===", g_divisor);
+    if (!g_jvmti_ready) {
+        jvmti_log("JVMTI is not ready; bytecode hooks were not installed");
+        return JNI_FALSE;
+    }
     redefine_loaded_classes(env);
+    return g_jvmti_ready ? JNI_TRUE : JNI_FALSE;
 }

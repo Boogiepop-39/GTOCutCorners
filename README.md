@@ -1,10 +1,14 @@
 # GTOCutCorners
 
-[GTOCore](https://github.com/GregTech-Odyssey/GTOCore) 附属模组。当前版本 **1.5.0-beta** 面向 **GTO 0.6.0-dev38**（gtocore `26.12.11` / gtceu `26.12.10`），把非发电机配方的处理时长按可配置倍率缩短，默认 **20 倍速**，并同时处理过去硬编码在机器里的配方时长。
+[GTOCore](https://github.com/GregTech-Odyssey/GTOCore) 附属模组。当前版本 **1.5.1-beta** 面向 **GTO 0.6.0-dev38**（gtocore `26.12.11` / gtceu `26.12.10`），把非发电机配方的处理时长按可配置倍率缩短，默认 **20 倍速**，并同时处理过去硬编码在机器里的配方时长。1.5.1-beta 提供 **Windows x64** 与 **Android arm64（Linux/OpenJDK 手机服务端）** 两套原生库；原生库不可用时，GT 数据配方和原版烹饪配方仍由纯 Java 回退加速。
 
 > 代码由 AI 生成并持续维护，未经完整人工审核。请在任意游戏阶段自行评估坏档风险。
+>
+> **发布状态**：GitHub 上当前发布的是 `v1.5.0-beta`（仅 Windows x64，在 Android arm64 手机上不会生效）。`1.5.1-beta` 是修复手机服务端问题的本地版本，按用户要求暂未推送 GitHub、也未上传新的 Release 资产；本地构建已完成并在 Windows x64 与 Android arm64 手机上实测。
 
 ## 下载安装（Release）
+
+> 注意：下方 GitHub Release 目前仍是 `v1.5.0-beta`，只带 Windows x64 的 DLL，**不能修复 Android arm64 手机服务端**。`v1.5.1-beta` 修复版尚未推送/发布，本地产物见 `build/libs/`。
 
 已构建好的 jar 直接从 GitHub Releases 下载，**不需要自己构建**：
 
@@ -21,14 +25,17 @@
 
 | GTOCutCorners | 适用 GTO | 说明 |
 |---|---|---|
-| **1.5.0-beta** | **GTO 0.6.0-dev38**（gtocore 26.12.11 / gtceu 26.12.10） | 当前分支。20 倍速默认值，适配新版配方系统与保护后的机器类；部分旧扩展已移除（见下） |
+| **1.5.1-beta** | **GTO 0.6.0-dev38**（gtocore 26.12.11 / gtceu 26.12.10） | 当前本地修复版，未推送 GitHub。新增 Android arm64 `.so`、原生加载失败时不提前返回、纯 Java 数据配方回退、明确的原生/JVMTI 状态日志 |
+| 1.5.0-beta | GTO 0.6.0-dev38 | 已发布到 GitHub Releases；只带 Windows x64 DLL，Android 手机服务端会报 `Native lib not found: libgtocutcorners_native.so` 且不生效 |
 | 1.4.x | GTO 0.5.6-beta 及更早 | 旧版 ÷4 / oneTick、超级样板总成、自定义多方块等；不适用于 0.6.0 |
 
-## 功能（1.5.0-beta）
+## 功能（1.5.1-beta）
 
 | 功能 | 说明 |
 |---|---|
 | 配方时长缩短 | `duration = max(1, floor(原时长 / speedDivisor))`，默认 `speedDivisor = 20`，即 20 倍速 |
+| 跨平台原生库 | Windows x64 使用 `native/libgtocutcorners_native.dll`；Android arm64 使用 `native/libgtocutcorners_native.so`（NDK r27c，ELF64 AArch64，16 KB 页对齐，仅依赖 `libc.so`/`libdl.so`） |
+| 纯 Java 回退 | 原生库缺失、加载或批量补丁失败时不中断：改用 Java 直接枚举 `GTRecipeDefinition.RECIPES` 并用反射/Unsafe 写 `duration`，原版烹饪配方照常加速；硬编码机器的字节码补丁仍需原生 JVMTI，失败会明确记日志 |
 | 硬编码时长机器 | 钻机、渔场、凿子机等 11 个目标类中的固定时长同样除以 `speedDivisor`（默认 20），不再固定为 ÷4 |
 | 原版配方缩短 | 可选的 MC 原版烹饪类配方加速（`patchVanilla`，默认开） |
 | 服务器启动时补丁 | 在服务端启动/进存档时同步执行一次，改配置后需重进存档或重启游戏 |
@@ -57,7 +64,7 @@
 
 ## 0.6.0 上已移除的功能
 
-GTO 0.6.0 的发行 jar 对内部类和 GTOLib 实现做了混淆与 native 保护，gtceu 也重构了配方/多方块 API。以下旧扩展依赖已不存在或不可引用的内部实现，**1.5.0-beta 中不再包含**：
+GTO 0.6.0 的发行 jar 对内部类和 GTOLib 实现做了混淆与 native 保护，gtceu 也重构了配方/多方块 API。以下旧扩展依赖已不存在或不可引用的内部实现，**1.5.x 中不再包含**：
 
 - 超级 ME 样板总成（原 `me_super_pattern_buffer`）及其界面、模型、配方；
 - 自定义多方块：简单之盒、不难之盒、原始石炉等，以及旧 coremod 注入的配方；
@@ -108,12 +115,17 @@ GTO 0.6.0 的发行 jar 对内部类和 GTOLib 实现做了混淆与 native 保�
 
 进存档后在实例 `minecraft\` 根目录查看：
 
-- `gtocutcorners_java.log`：配置值、`nativeMassPatch(divisor=20)` 结果、`DONE MassPatch=... Vanilla=...`
+- `gtocutcorners_java.log`：`Platform: os.name=... os.arch=... library=...`、原生库加载与 `JVMTI hooks enabled`（或 `NOT enabled`）、`patchVanilla`、`nativeMassPatch(divisor=20)`，最后一行 `=== DONE MassPatch=... Vanilla=... Native=yes|no ===`
 - `gtocutcorners_native.log`：配方来源、总数、实际改写数、跳过数、快照数
-- `gtocutcorners_jvmti.log`：每个硬编码机器的匹配/改写结果；未命中会有 `WARN ... expected ... found ...`
-- `gtocutcorners_watchdog.log`：`JNI_OnLoad` 与 JVMTI 初始化结果
+- `gtocutcorners_jvmti.log`：`JVMTI READY`、每个硬编码机器的匹配/改写结果；未命中会有 `WARN ... expected ... found ...`
+- `gtocutcorners_watchdog.log`：`JNI_OnLoad` 与 `init_jvmti returned: 1`
 
-2026-12-26 在 dev38 的实测启动记录：GT 配方 52,369 条，实际缩短 51,291 条，按发电/豁免规则跳过 878 条；原版配方改写 1,024 条；服务端启动时已加载的 10 个硬编码目标全部命中，无崩溃。该次测试验证了补丁安装与字节码/字段改写；无尽流体钻机那一类在启动时尚未加载，由 ClassFileLoadHook 在首次使用时改写，未逐台机器做人工计时。
+### 1.5.1-beta 实测（2026-12-26）
+
+- **Android arm64 手机服务端**（小米 12S Ultra，MCmobileserver，OpenJDK `25.0.5-internal`，`os.name=Linux os.arch=aarch64`）：`Native lib loaded: libgtocutcorners_native.so`、`JVMTI hooks enabled`、原版 1,024 条、GT 原生批量改写 51,291 条、`Native=yes`；JVMTI 无 WARN/ERR，已加载 10 个硬编码目标全部命中，服务端正常 `Done` 并监听 25565。
+- **Windows x64 客户端/服务端**（Java 25.0.4.1）：加载 `.dll`，同样 51,291 / 1,024，10 个已加载硬编码目标全部命中，无 `VerifyError`/崩溃。
+- 1.5.0-beta 在手机上的旧日志只有 `Native lib not found: libgtocutcorners_native.so`，随即返回；1.5.1-beta 正是修复此问题。
+- 10 个启动时已加载目标全部在运行日志中命中；无尽流体钻机对应类在启动时尚未加载，离线字节码测试通过，由 ClassFileLoadHook 在首次使用时改写。未逐台机器做人工计时。
 
 ## 构建
 
@@ -128,16 +140,27 @@ $gtocore = "$instance\minecraft\mods\gtocore-forge-1.20.1-26.12.11.jar"
 ```
 
 - `extractGtoDeps` 会从实例 `minecraft\mods` 暂存 gtceu、datasynclib、gtoutils、gtorenders、fastrecipesearch（含内嵌 RecipeSearch）、AE2、LDLib、Architectury、Botania、KotlinForForge、LeanObject（含内嵌 FastCollection）到 `build\gtodeps`，再编译打包；请保证实例里已有这些 jar。
-- 版本号在 `gradle.properties` 的 `mod_version`（当前 `1.5.0-beta`），产物为 `build\libs\!0000_gtocutcorners-<版本>.jar`。
-- native DLL **不由 Gradle 自动编译**。Gradle 的 `jar` 任务只是把 `build\generated\native\native\` 里的 `libgtocutcorners_native.dll/.exp/.lib` 打进 jar 的 `native/`；`clean` 会删掉该目录，清理后重打包前要重新编译或拷回 DLL。
-- 重新编译 native（Windows x64，MSVC，`patcher.c` 末尾已 `#include "jvmti_patch.c"`，只需编译 `patcher.c`）：
+- 版本号在 `gradle.properties` 的 `mod_version`（当前 `1.5.1-beta`），产物为 `build\libs\!0000_gtocutcorners-<版本>.jar`。1.5.1-beta 的本地构建为 136,575 字节，SHA-256 `F4CB451E5050E4ED5A91A6ACA9F94B6AEA999B33086DE3AB446D6A87AD39D129`。
+- native 库 **不由 Gradle 自动编译**。Gradle 的 `jar` 任务把 `build\generated\native\native\` 里的 `*.dll/*.exp/*.lib` 和 `*.so` 打进 jar 的 `native/`；`clean` 会删掉该目录，清理后重打包前要重新编译并放回两套产物。
+- 重新编译 Windows x64（MSVC，`patcher.c` 末尾已 `#include "jvmti_patch.c"`，只需编译 `patcher.c`）：
 
 ```bat
 call "<Visual Studio BuildTools>\VC\Auxiliary\Build\vcvars64.bat"
-cl /LD /Fe:libgtocutcorners_native.dll patcher.c /I"%JAVA_HOME%\include" /I"%JAVA_HOME%\include\win32" /nologo /O2 /utf-8
+cl /LD /Fe:libgtocutcorners_native.dll patcher.c /I"%JAVA_HOME%\include" /I"%JAVA_HOME%\include\win32" /nologo /O2 /W3 /utf-8
 ```
 
-把产物放进 `build\generated\native\native\` 后再运行 Gradle 打包。C 源文件只含 ASCII，混淆类名以 UTF-8 `\x` 转义书写；`src\main\native\build.bat` 是旧脚本，不推荐使用。
+- 重新编译 Android arm64（Android NDK r27c，在 `src\main\native` 目录用 PowerShell 执行；Windows 版 JDK 只带 `include\win32\jni_md.h`，Android/Linux 变体由仓库内 `android-include\jni_md.h` 提供）：
+
+```powershell
+$ndk = '<android-ndk-r27c 根目录>'
+$clang = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe"
+$sysroot = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot"
+& $clang --target=aarch64-linux-android21 "--sysroot=$sysroot" -shared -fPIC -O2 -fno-omit-frame-pointer `
+  "-Wl,-z,max-page-size=16384" "-Wl,-z,relro" "-Wl,-z,now" "-Wl,--build-id=sha1" `
+  -o libgtocutcorners_native.so patcher.c "-Iandroid-include" "-I$env:JAVA_HOME\include"
+```
+
+把 `libgtocutcorners_native.dll/.exp/.lib` 与 `libgtocutcorners_native.so` 都放进 `build\generated\native\native\` 后再运行 Gradle 打包。当前 `.so` 为 30,968 字节，ELF64 AArch64、ET_DYN、16 KB 页对齐，动态依赖只有 `libc.so` 和 `libdl.so`。C 源文件只含 ASCII，混淆类名以 UTF-8 `\x` 转义书写；`src\main\native\build.bat` 是旧脚本，不推荐使用。
 
 ## 协议
 

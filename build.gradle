@@ -134,12 +134,13 @@ tasks.named('compileJava').configure {
     dependsOn 'extractGtoDeps'
 }
 
-// Package the prebuilt native DLL (built by buildNativeDll from src/main/native,
-// see build.bat - MSVC-only) into the mod jar under native/, where GTOCutCorners
-// extracts and loads it at runtime.
+// Package prebuilt native libraries into the mod jar under native/, where
+// GTOCutCorners extracts and loads the one matching the runtime OS.
+//   Windows x64: libgtocutcorners_native.dll (+ .exp/.lib), MSVC
+//   Android arm64 (Linux): libgtocutcorners_native.so, NDK clang
 tasks.named('jar', Jar).configure {
     from(layout.buildDirectory.dir('generated/native/native')) {
-        include '*.dll', '*.exp', '*.lib'
+        include '*.dll', '*.exp', '*.lib', '*.so'
         into 'native'
     }
 }

@@ -129,13 +129,19 @@ public class GTOCutCorners {
     // ======================== JNI (real functions only) ========================
 
     private static native Collection<GTRecipeDefinition> getRecipeCollection();
-    private static native int nativeSetIntField(Object obj, String fieldName, int newValue);
     /**
      * Batch-patch GT recipe durations. divisor semantics: 0 = force 1 tick
      * (oneTickMode sentinel), N >= 1 = duration = max(1, original / N).
+     * Returns a negative value on fatal failure (Java fallback then runs).
      */
     private static native int nativeMassPatch(int divisor);
-    private static native void nativeInitJVMTI(int divisor);
+    /** Installs the duration-bytecode hooks; returns whether JVMTI is ready. */
+    private static native boolean nativeInitJVMTI(int divisor);
+
+    private static volatile boolean nativeLibLoaded = false;
+    private static Field gtDurationField;
+    private static boolean gtDurationReflectFailed;
+    private static boolean gtDurationReflectErrorLogged;
 
     // ======================== cookingTime field discovery ========================
 
@@ -244,7 +250,9 @@ public class GTOCutCorners {
 
     private static boolean isExcluded(GTRecipeDefinition r) {
         if (r.recipeType == null) return false;
-        String tn = r.recipeType.toString(); // "namespace:path"
+        String tn;
+        try { tn = r.recipeType.registryName.toString(); }
+        catch (Throwable ignored) { tn = r.recipeType.toString(); } // "namespace:path"
         int colon = tn.indexOf(':');
         String path = colon >= 0 ? tn.substring(colon + 1) : tn;
         int slash = path.indexOf('/');
@@ -252,22 +260,70 @@ public class GTOCutCorners {
         return EXCLUDED_TYPES.contains(path);
     }
 
-    private static int patchGT(Collection<GTRecipeDefinition> recipes) {
-        int count = 0, skipped = 0, errors = 0, total = 0;
+    /** Pure-Java view of the same global recipe map the native patcher reads. */
+    private static Collection<GTRecipeDefinition> javaRecipeCollection() {
+        try {
+            return new ArrayList<>(GTRecipeDefinition.RECIPES.values());
+        } catch (Throwable t) {
+            jlog("Java recipe collection failed: " + t);
+            return Collections.emptyList();
+        }
+    }
+
+    /** Writes GTRecipeDefinition.duration without native code (normal reflection first, then Unsafe). */
+    private static boolean writeGtDuration(GTRecipeDefinition r, int target) {
+        try {
+            if (gtDurationField == null) {
+                Field f = GTRecipeDefinition.class.getDeclaredField("duration");
+                f.setAccessible(true);
+                gtDurationField = f;
+            }
+            if (!gtDurationReflectFailed) {
+                try { gtDurationField.setInt(r, target); return true; }
+                catch (Throwable t) { gtDurationReflectFailed = true; }
+            }
+            Object u = unsafeObj;
+            if (u == null) {
+                Class<?> uc = Class.forName("sun.misc.Unsafe");
+                Field uf = uc.getDeclaredField("theUnsafe");
+                uf.setAccessible(true);
+                u = uf.get(null);
+                unsafeObj = u;
+            }
+            Class<?> uc = u.getClass();
+            long off = (long) uc.getMethod("objectFieldOffset", Field.class).invoke(u, gtDurationField);
+            uc.getMethod("putInt", Object.class, long.class, int.class).invoke(u, r, off, target);
+            return true;
+        } catch (Throwable t) {
+            if (!gtDurationReflectErrorLogged) {
+                gtDurationReflectErrorLogged = true;
+                jlog("Java duration write failed: " + t);
+            }
+            return false;
+        }
+    }
+
+    /** Platform-independent data-layer fallback used when the native library cannot be loaded or fails. */
+    private static int patchGTJava(Collection<GTRecipeDefinition> recipes) {
+        int count = 0, skipped = 0, errors = 0, genSkip = 0, total = 0;
         for (GTRecipeDefinition r : recipes) {
             total++;
             try {
+                if (r.getOutputEUt() > 0) { genSkip++; continue; }
                 if (isExcluded(r)) { skipped++; continue; }
                 int target = targetDuration(r);
                 if (r.duration != target) {
-                    nativeSetIntField(r, "duration", target);
-                    count++;
+                    if (writeGtDuration(r, target)) count++;
+                    else errors++;
                 } else {
                     skipped++;
                 }
-            } catch (Exception e) { errors++; }
+            } catch (Throwable e) {
+                errors++;
+            }
         }
-        jlog("patchGT: " + count + " patched " + skipped + " skipped " + errors + " errors");
+        jlog("patchGT(Java fallback): total=" + total + " patched=" + count + " genSkip=" + genSkip
+            + " ruleSkip=" + skipped + " errors=" + errors);
         return count;
     }
 
@@ -307,56 +363,106 @@ public class GTOCutCorners {
     private static void loadAndPatch(ServerLevel level) {
         jlog("=== START ===");
         try {
-            String osName = System.getProperty("os.name").toLowerCase(Locale.ROOT);
+            // divisor: 0 = oneTickMode sentinel (force 1 tick), else the configured factor.
+            // The same divisor drives the recipe-data patch and the hardcoded
+            // machine-duration bytecode patches installed by the JVMTI hook.
+            int divisor = config.oneTickMode ? 0 : Math.max(1, config.speedDivisor);
+
+            String osName = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+            String osArch = System.getProperty("os.arch", "?");
             String libName;
             if (osName.contains("win")) libName = "libgtocutcorners_native.dll";
             else if (osName.contains("mac")) libName = "libgtocutcorners_native.dylib";
             else libName = "libgtocutcorners_native.so";
-            InputStream in = GTOCutCorners.class.getClassLoader().getResourceAsStream("native/" + libName);
-            if (in == null) { jlog("Native lib not found: " + libName); vlog("ERR", "Native lib not found: %s", libName); return; }
-            Path tmp = Files.createTempDirectory("g"); Path dp = tmp.resolve(libName);
-            Files.copy(in, dp, StandardCopyOption.REPLACE_EXISTING); in.close();
-            System.load(dp.toAbsolutePath().toString());
-            jlog("Native lib loaded: " + libName);
+            jlog("Platform: os.name=" + System.getProperty("os.name") + " os.arch=" + osArch + " java="
+                + System.getProperty("java.version") + " library=" + libName);
 
-            // divisor: 0 = oneTickMode sentinel (force 1 tick), else the configured factor.
-            // The same divisor drives both the recipe-data patch and the hardcoded
-            // machine-duration bytecode patches installed by the JVMTI hook.
-            int divisor = config.oneTickMode ? 0 : Math.max(1, config.speedDivisor);
-
-            // JVMTI init (bytecode hooks: drill logic + hardcoded-duration machines)
-            if (jvmtiRetransformDone.compareAndSet(false, true)) {
-                nativeInitJVMTI(divisor);
-                jlog("JVMTI retransform done (divisor=" + divisor + ")");
-            } else {
-                jlog("JVMTI retransform already done, skipping");
+            // ---------------------------------------------------------------
+            // Native accelerator (recipe-data mass patch + JVMTI bytecode hooks).
+            // Any failure here is non-fatal: GT data recipes and vanilla cooking
+            // recipes still run through the pure-Java path below.
+            // ---------------------------------------------------------------
+            boolean nativeLoaded = false;
+            try {
+                InputStream in = GTOCutCorners.class.getClassLoader().getResourceAsStream("native/" + libName);
+                if (in == null) {
+                    jlog("Native lib not found in jar: native/" + libName + " (platform " + osName + "/" + osArch + ")");
+                    vlog("ERR", "Native lib not found: %s", libName);
+                } else {
+                    Path tmp = Files.createTempDirectory("gtocutcorners");
+                    Path dp = tmp.resolve(libName);
+                    try (InputStream stream = in) {
+                        Files.copy(stream, dp, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    System.load(dp.toAbsolutePath().toString());
+                    nativeLoaded = true;
+                    nativeLibLoaded = true;
+                    jlog("Native lib loaded: " + libName + " (" + osName + "/" + osArch + ")");
+                }
+            } catch (Throwable t) {
+                jlog("Native lib unavailable: " + t);
+                vlog("ERR", "Native lib unavailable: %s", t.toString());
+                for (StackTraceElement s : t.getStackTrace()) jlog("  " + s);
             }
 
-            // vanilla patch
+            if (nativeLoaded) {
+                try {
+                    if (jvmtiRetransformDone.compareAndSet(false, true)) {
+                        boolean jvmtiOk = nativeInitJVMTI(divisor);
+                        if (jvmtiOk) {
+                            jlog("JVMTI hooks enabled (divisor=" + divisor + ")");
+                        } else {
+                            jlog("JVMTI hooks NOT enabled (see gtocutcorners_jvmti.log); hardcoded machine durations stay original");
+                        }
+                    } else {
+                        jlog("JVMTI retransform already done, skipping");
+                    }
+                } catch (Throwable t) {
+                    jlog("JVMTI init failed: " + t);
+                }
+            } else {
+                jlog("Native accelerator unavailable; using pure-Java fallback for GT data recipes and vanilla recipes. Hardcoded machine durations remain original on this platform.");
+            }
+
+            // vanilla patch (pure Java, works with or without native)
             int va = 0;
             if (config.patchVanilla) va = patchVanilla(level);
 
             // GT patch
             int massResult = 0;
             if (config.patchGT) {
-                Collection<GTRecipeDefinition> recipes = getRecipeCollection();
-                if (recipes == null) {
-                    jlog("ERROR: recipe collection unavailable; GT recipe patch skipped");
-                    recipes = Collections.emptyList();
+                Collection<GTRecipeDefinition> recipes = null;
+                if (nativeLoaded) {
+                    try { recipes = getRecipeCollection(); }
+                    catch (Throwable t) { jlog("native getRecipeCollection failed: " + t); }
                 }
-                jlog("Got " + recipes.size() + " GT recipes");
+                if (recipes == null) {
+                    recipes = javaRecipeCollection();
+                    jlog("Recipe collection via Java: " + recipes.size());
+                } else {
+                    jlog("Got " + recipes.size() + " GT recipes");
+                }
                 if (config.patchGTMass) {
-                    massResult = nativeMassPatch(divisor);
-                    jlog("nativeMassPatch(divisor=" + divisor + "): " + massResult);
+                    if (nativeLoaded) {
+                        try {
+                            massResult = nativeMassPatch(divisor);
+                            jlog("nativeMassPatch(divisor=" + divisor + "): " + massResult);
+                        } catch (Throwable t) {
+                            jlog("nativeMassPatch failed: " + t);
+                            massResult = -1;
+                        }
+                    } else {
+                        massResult = -1;
+                    }
                     if (massResult < 0) {
-                        int fallback = patchGT(recipes);
-                        jlog("native mass patch failed; Java fallback patched " + fallback);
+                        int fallback = patchGTJava(recipes);
+                        jlog("Java fallback patched " + fallback + " GT recipes");
                         massResult = fallback;
                     }
                 }
             }
 
-            jlog("=== DONE MassPatch=" + massResult + " Vanilla=" + va + " ===");
+            jlog("=== DONE MassPatch=" + massResult + " Vanilla=" + va + " Native=" + (nativeLoaded ? "yes" : "no") + " ===");
         } catch (Throwable t) {
             jlog("FATAL: " + t);
             for (StackTraceElement s : t.getStackTrace()) jlog("  " + s);
