@@ -1,13 +1,10 @@
 package com.gtocutcorners;
 
 import com.gregtechceu.gtceu.api.recipe.GTRecipeDefinition;
-import com.gtocutcorners.bootstrap.GTOCScannerUnlock;
-import com.gtocutcorners.data.ContentDump;
 import com.gtocutcorners.registry.GTOBlocks;
 import com.gtocutcorners.registry.GTOCreativeTabs;
 import com.gtocutcorners.registry.GTOCLang;
 import com.gtocutcorners.registry.GTOItems;
-import com.gtocutcorners.recipe.GTOCRecipes;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -20,7 +17,6 @@ import net.minecraftforge.event.server.ServerStartingEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
-import net.minecraftforge.fml.event.lifecycle.FMLLoadCompleteEvent;
 import net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
 import net.minecraftforge.eventbus.api.IEventBus;
@@ -62,23 +58,9 @@ public class GTOCutCorners {
         GTOItems.ITEMS.register(modBus);
         GTOCreativeTabs.TABS.register(modBus);
         MinecraftForge.EVENT_BUS.register(this);
-        MinecraftForge.EVENT_BUS.addListener((ServerStartedEvent e) -> {
-            if (config.dumpContent) {
-                jlog("[GTO] dumpContent enabled, exporting content database...");
-                ContentDump.dump(e.getServer());
-            }
-        });
-        modBus.addListener((FMLCommonSetupEvent e) -> {
-            jlog("[GTO] FMLCommonSetupEvent: machine registration is handled by the GTO-window coremod");
-            GTOCScannerUnlock.apply();
-        });
+        modBus.addListener((FMLCommonSetupEvent e) ->
+            jlog("[GTO] FMLCommonSetupEvent: speed patcher active; GTO-internal addon content is disabled on 0.6.0"));
         modBus.addListener((FMLClientSetupEvent e) -> GTOCLang.registerDynamic());
-        modBus.addListener((FMLLoadCompleteEvent e) -> {
-            // Recipes are owned by the coremod inline path only (GTOHJS-aligned).
-            // No second registration path touches GTO recipe maps, to avoid
-            // racing with GTO's async client-side data init.
-            jlog("[GTO] FMLLoadCompleteEvent: recipes are owned by the inline coremod path");
-        });
     }
 
     public static boolean registerMachines() {
@@ -153,7 +135,7 @@ public class GTOCutCorners {
      * (oneTickMode sentinel), N >= 1 = duration = max(1, original / N).
      */
     private static native int nativeMassPatch(int divisor);
-    private static native void nativeInitJVMTI();
+    private static native void nativeInitJVMTI(int divisor);
 
     // ======================== cookingTime field discovery ========================
 
@@ -337,16 +319,18 @@ public class GTOCutCorners {
             System.load(dp.toAbsolutePath().toString());
             jlog("Native lib loaded: " + libName);
 
-            // JVMTI init (bytecode hooks: drills, custom machines, overclocking)
+            // divisor: 0 = oneTickMode sentinel (force 1 tick), else the configured factor.
+            // The same divisor drives both the recipe-data patch and the hardcoded
+            // machine-duration bytecode patches installed by the JVMTI hook.
+            int divisor = config.oneTickMode ? 0 : Math.max(1, config.speedDivisor);
+
+            // JVMTI init (bytecode hooks: drill logic + hardcoded-duration machines)
             if (jvmtiRetransformDone.compareAndSet(false, true)) {
-                nativeInitJVMTI();
-                jlog("JVMTI retransform done");
+                nativeInitJVMTI(divisor);
+                jlog("JVMTI retransform done (divisor=" + divisor + ")");
             } else {
                 jlog("JVMTI retransform already done, skipping");
             }
-
-            // divisor: 0 = oneTickMode sentinel (force 1 tick), else the configured factor
-            int divisor = config.oneTickMode ? 0 : Math.max(1, config.speedDivisor);
 
             // vanilla patch
             int va = 0;
@@ -356,6 +340,10 @@ public class GTOCutCorners {
             int massResult = 0;
             if (config.patchGT) {
                 Collection<GTRecipeDefinition> recipes = getRecipeCollection();
+                if (recipes == null) {
+                    jlog("ERROR: recipe collection unavailable; GT recipe patch skipped");
+                    recipes = Collections.emptyList();
+                }
                 jlog("Got " + recipes.size() + " GT recipes");
                 if (config.patchGTMass) {
                     massResult = nativeMassPatch(divisor);

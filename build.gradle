@@ -34,104 +34,84 @@ minecraft {
 // ---------------------------------------------------------------------------
 // GTO dependency staging (build-time only, paths passed via -P flags).
 //
-// GTOCore bundles patched gtceu/gtolib/AE2/gtmthings under META-INF/jarjar.
-// They are already deobfuscated (Mojang names), so they only need unpacking --
-// no fg.deobf step. Runtime-only jars (LDLib, Architectury, Botania,
-// KotlinForForge) are copied from the local test instance so the exact shipped
-// versions are what we compile against. None of this is committed: pass
-// -Pgtocore_jar=... -Pgto_instance_dir=... on the command line.
+// 0.6.0-dev38 layout: GTOCore ships gtocore + gtolib + native0 in a single jar
+// (seal-protected); gtceu, datasynclib, gtoutils, gtorenders and
+// fastrecipesearch are separate mod jars, as are the runtime-only libraries
+// (LDLib, Architectury, Botania, KotlinForForge). Everything is copied from
+// the local test instance so the exact shipped versions are what we compile
+// against. None of this is committed: pass -Pgtocore_jar=... -Pgto_instance_dir=...
 // ---------------------------------------------------------------------------
 def gtoDepsDir = layout.buildDirectory.dir('gtodeps')
 def gtocoreJar = file(project.findProperty('gtocore_jar') ?: 'UNKNOWN')
 def gtoInstanceDir = file(project.findProperty('gto_instance_dir') ?: 'UNKNOWN')
 
 tasks.register('extractGtoDeps') {
-    description = 'Unpack GTOCore jar-in-jar dependencies used as compile-only deps.'
+    description = 'Stage GTOCore and sibling mod jars used as compile-only deps.'
     group = 'gto'
 
     inputs.file(gtocoreJar)
     outputs.dir(gtoDepsDir)
+    outputs.upToDateWhen { false }
 
     doLast {
         def outDir = gtoDepsDir.get().asFile
         if (!gtocoreJar.exists()) {
             throw new GradleException("GTOCore jar not found: ${gtocoreJar}. Pass -Pgtocore_jar=<path to gtocore-forge jar>.")
         }
+        if (!gtoInstanceDir.exists()) {
+            throw new GradleException("GTO instance dir not found: ${gtoInstanceDir}. Pass -Pgto_instance_dir=<instance dir>.")
+        }
 
+        delete outDir
         outDir.mkdirs()
 
-        // 1. jar-in-jar payloads
-        def gtocoreZip = new java.util.zip.ZipFile(gtocoreJar)
-        try {
-            gtocoreZip.entries().each { entry ->
-                if (entry.name.startsWith('META-INF/jarjar/') && entry.name.endsWith('.jar')) {
-                    def target = new File(outDir, entry.name.substring('META-INF/jarjar/'.length()))
-                    if (!target.exists()) {
-                        gtocoreZip.getInputStream(entry).withStream { input ->
-                            target.withOutputStream { output -> output << input }
-                        }
-                        logger.lifecycle("extractGtoDeps: ${target.name} (${target.length() / 1048576}MB)")
-                    }
-                }
+        def modsDir = new File(gtoInstanceDir, 'minecraft/mods')
+        // prefix in the instance mods dir -> normalized name in build/gtodeps
+        def wanted = [
+            ['gtceu-', 'gtceu.jar'],
+            ['datasynclib-', 'datasynclib.jar'],
+            ['gtoutils-', 'gtoutils.jar'],
+            ['gtorenders-', 'gtorenders.jar'],
+            ['fastrecipesearch-', 'fastrecipesearch.jar'],
+            ['appliedenergistics2-', 'ae2.jar'],
+            ['ldlib-', 'ldlib.jar'],
+            ['architectury-', 'architectury.jar'],
+            ['Botania-', 'botania.jar'],
+            ['kotlinforforge-', 'kotlinforforge.jar'],
+            ['leanobject-', 'leanobject.jar'],
+        ]
+        wanted.each { pair ->
+            def matches = modsDir.listFiles()?.findAll { it.name.startsWith(pair[0]) && it.name.endsWith('.jar') } ?: []
+            if (matches.size() != 1) {
+                throw new GradleException("extractGtoDeps: expected exactly one ${pair[0]}*.jar in ${modsDir}, found ${matches*.name}")
             }
-        } finally {
-            gtocoreZip.close()
+            def target = new File(outDir, pair[1])
+            target.bytes = matches[0].bytes
+            logger.lifecycle("extractGtoDeps: ${matches[0].name} -> ${pair[1]}")
         }
 
-        // 2. Runtime mod jars from the local test instance
-        if (gtoInstanceDir.exists()) {
-            def modsDir = new File(gtoInstanceDir, 'minecraft/mods')
-            def wanted = [
-                ['ldlib-forge', 'ldlib.jar'],
-                ['architectury', 'architectury.jar'],
-                ['Botania-1.20.1', 'botania.jar'],
-                ['kotlinforforge', 'kotlinforforge.jar'],
-            ]
-            if (modsDir.exists()) {
-                modsDir.listFiles()?.each { f ->
-                    wanted.each { pair ->
-                        if (f.name.startsWith(pair[0]) && f.name.endsWith('.jar')) {
-                            def target = new File(outDir, pair[1])
-                            if (!target.exists()) {
-                                target.bytes = f.bytes
-                                logger.lifecycle("extractGtoDeps: ${f.name} -> ${pair[1]}")
-                            }
+        // Unpack jar-in-jar payloads (fastrecipesearch -> gto.recipesearch,
+        // leanobject -> gto.fastcollection, ...) so they land on the compile classpath.
+        new File(outDir, '').listFiles()?.findAll { it.name.endsWith('.jar') }?.each { outer ->
+            def zip = new java.util.zip.ZipFile(outer)
+            try {
+                zip.entries().each { entry ->
+                    if (entry.name.startsWith('META-INF/jarjar/') && entry.name.endsWith('.jar')) {
+                        def nested = new File(outDir, entry.name.substring('META-INF/jarjar/'.length()))
+                        zip.getInputStream(entry).withStream { input ->
+                            nested.withOutputStream { output -> output << input }
                         }
+                        logger.lifecycle("extractGtoDeps: ${outer.name}!/${entry.name} -> ${nested.name}")
                     }
                 }
-            }
-        } else {
-            logger.warn("extractGtoDeps: test instance dir missing, skipping LDLib/Architectury/Botania/KFF (${gtoInstanceDir})")
-        }
-
-        def required = ['gtceu-1.20.1-forge-1.20.1-26.7.3.jar',
-                        'gtolib-forge-1.20.1-26.7.4.jar',
-                        'appliedenergistics2-forge-1.20.1-15.267.4.jar',
-                        'fastcollection-1.2.jar',
-                        'gtmthings-forge-1.20.1-26.7.1.jar']
-        required.each { name ->
-            if (!new File(outDir, name).exists()) {
-                throw new GradleException("extractGtoDeps: expected ${name} was not produced")
+            } finally {
+                zip.close()
             }
         }
     }
 }
 
 sourceSets.main.resources { srcDir 'src/generated/resources' }
-
-// Compile-only stubs for GTOCore's native-protected classes (com.fast.recipesearch).
-// The real classes are injected at runtime by gtonativelib; the stubs exist only
-// so mixins can name the types and must never be packaged into the jar.
-sourceSets.create('stubs') {
-    java {}
-}
-tasks.named('compileStubsJava', JavaCompile).configure {
-    options.encoding = 'UTF-8'
-    options.release = 17
-}
-dependencies {
-    compileOnly sourceSets.stubs.output
-}
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
@@ -148,12 +128,10 @@ dependencies {
     compileOnly files(gtocoreJar)
     compileOnly files({ gtoDepsDir.get().asFile.listFiles()?.findAll { it.name.endsWith('.jar') } ?: [] })
     compileOnly 'it.unimi.dsi:fastutil:8.5.12'
-
-    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
 }
 
 tasks.named('compileJava').configure {
-    dependsOn 'extractGtoDeps', 'compileStubsJava'
+    dependsOn 'extractGtoDeps'
 }
 
 // Package the prebuilt native DLL (built by buildNativeDll from src/main/native,
@@ -189,7 +167,6 @@ tasks.named('jar', Jar).configure {
                     'Implementation-Version'  : project.jar.archiveVersion,
                     'Implementation-Vendor'   : mod_authors,
                     'Implementation-Timestamp': new Date().format("yyyy-MM-dd'T'HH:mm:ssZ"),
-                    'MixinConfigs'            : 'gtocutcorners.mixins.json',
             ])
         }
     finalizedBy 'reobfJar'

@@ -17,22 +17,20 @@ public class GTOConfig {
      * Divide non-excluded recipe durations by this factor: duration = max(1, original / speedDivisor).
      * Only used when oneTickMode is false. Values below 1 are clamped back to 1 on load.
      */
-    public int speedDivisor = 4;
+    public int speedDivisor = 20;
 
+    /** Speed divisor for non-excluded recipe durations and the hardcoded machine durations. */
     public boolean patchVanilla = true;
     public boolean patchGT = true;
     public boolean patchGTMass = true;
 
-    /**
-     * Diagnostic switch: set false to skip GTO-window machine registration.
-     * Used to isolate whether the registered multiblocks break GTO's EMI data init.
-     */
+    /** Retained for config-file compatibility; GTO-internal addon machines are not registered on 0.6.0. */
     public boolean registerMachines = true;
 
-    /** Set true and start a world once to export content database to config/gtocutcorners/content_dump/. */
+    /** Retained for config-file compatibility; content dump is not available on 0.6.0. */
     public boolean dumpContent = false;
 
-    /** Super ME Pattern Buffer layout (capacity = patternsPerRow * rowsPerPage * maxPages). */
+    /** Retained for config-file compatibility (old Super ME Pattern Buffer layout). */
     public SuperPatternBuffer superPatternBuffer = new SuperPatternBuffer();
 
     public static class SuperPatternBuffer {
