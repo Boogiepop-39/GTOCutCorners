@@ -1,6 +1,8 @@
 # GTOCutCorners
 
-[GTOCore](https://github.com/GregTech-Odyssey/GTOCore) 的附属模组，用于按可配置倍率缩短 GT 配方与 GT 机器的处理时长，默认 **20 倍速**。当前版本 **1.5.1-beta**，适用于 **GTO 0.6.0-dev38**（gtocore `26.12.11` / gtceu `26.12.10`）。
+[GTOCore](https://github.com/GregTech-Odyssey/GTOCore) 的附属模组，用于按可配置倍率缩短 GT 配方与 GT 机器的处理时长，默认 **20 倍速**。当前版本 **1.5.2-beta**，适用于 **GTO 0.6.0-dev38**（gtocore `26.12.11` / gtceu `26.12.10`）。
+
+> 代码由 AI 生成并持续维护，未经完整人工审核。请在任意游戏阶段自行评估坏档风险。
 
 ## 功能
 
@@ -11,6 +13,7 @@
 | 原版烹饪加速 | 可选地同时缩短原版熔炉、烟熏炉等烹饪类配方的时长 |
 | 多平台支持 | Windows x64 与 Android arm64（Linux/OpenJDK 手机服务端）使用对应的原生加速库 |
 | 数据层回退 | 原生加速不可用时，GT 数据配方与原版烹饪配方仍可通过纯 Java 路径加速；硬编码机器时长需要原生加速 |
+| 运行时配方修正 | 兼容 GTOCore 的原生配方缓存：如果机器运行时仍拿到未缩短的旧时长副本，会在开始处理时同步修正，保证实际处理耗时与配方显示一致 |
 | 启动时生效 | 在服务端启动或进入存档时同步应用一次；修改配置后需重新进入存档或重启游戏 |
 | 防止重复缩短 | 记录配方的原始时长，重试或重复加载不会让同一配方被反复除算 |
 | ME 网络扫描器 | 右键 ME 网络方块查看网络内存储的物品与流体 |
@@ -19,7 +22,7 @@
 
 ## 下载与安装
 
-1. 打开 [Releases](https://github.com/Boogiepop-39/GTOCutCorners/releases) 页面，下载最新版本的 `gtocutcorners-<版本>.jar`（当前为 [v1.5.1-beta](https://github.com/Boogiepop-39/GTOCutCorners/releases/tag/v1.5.1-beta)）。
+1. 打开 [Releases](https://github.com/Boogiepop-39/GTOCutCorners/releases) 页面，下载最新版本的 `gtocutcorners-<版本>.jar`（当前为 [v1.5.2-beta](https://github.com/Boogiepop-39/GTOCutCorners/releases/tag/v1.5.2-beta)）。
 2. 把下载到的 jar 原样放入实例的 `minecraft\mods\` 目录。
 3. 启动游戏或服务端即可，不需要额外安装器或手动改配置。
 
@@ -96,8 +99,9 @@
 
 | GTOCutCorners | 适用 GTO | 说明 |
 |---|---|---|
-| **1.5.1-beta** | GTO 0.6.0-dev38 | 默认 20 倍速；支持 Windows x64 与 Android arm64，包含纯 Java 数据配方回退 |
-| 1.5.0-beta | GTO 0.6.0-dev38 | 默认 20 倍速，仅支持 Windows x64；Android arm64 上不会生效，请使用 1.5.1-beta 或更新版本 |
+| **1.5.2-beta** | GTO 0.6.0-dev38 | 默认 20 倍速；支持 Windows x64 与 Android arm64；修复 GTOCore 原生缓存导致机器实际运行时仍使用旧时长的问题，包含纯 Java 数据配方回退 |
+| 1.5.1-beta | GTO 0.6.0-dev38 | 支持 Windows x64 与 Android arm64；部分走 GTOCore 原生缓存的配方可能在运行时仍使用旧时长，请升级到 1.5.2-beta |
+| 1.5.0-beta | GTO 0.6.0-dev38 | 默认 20 倍速，仅支持 Windows x64；Android arm64 上不会生效，请使用 1.5.2-beta |
 | 1.4.x | GTO 0.5.6-beta 及更早 | 旧版倍速与扩展内容，不适用于 0.6.0 |
 
 > 硬编码机器加速依赖于 GTO 0.6.0-dev38 的具体机器实现。GTOCore 更新构建后，机器类或内部逻辑可能变化，需要对应版本适配。

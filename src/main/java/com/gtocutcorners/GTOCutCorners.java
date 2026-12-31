@@ -1,5 +1,9 @@
 package com.gtocutcorners;
 
+import com.gregtechceu.gtceu.api.blockentity.MetaMachineBlockEntity;
+import com.gregtechceu.gtceu.api.machine.feature.IRecipeLogicMachine;
+import com.gregtechceu.gtceu.api.machine.trait.RecipeLogic;
+import com.gregtechceu.gtceu.api.recipe.GTRecipe;
 import com.gregtechceu.gtceu.api.recipe.GTRecipeDefinition;
 import com.gtocutcorners.registry.GTOBlocks;
 import com.gtocutcorners.registry.GTOCreativeTabs;
@@ -10,10 +14,15 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.crafting.*;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
+import net.minecraftforge.event.level.ChunkEvent;
 import net.minecraftforge.event.server.ServerStartedEvent;
 import net.minecraftforge.event.server.ServerStartingEvent;
+import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
@@ -139,6 +148,16 @@ public class GTOCutCorners {
     private static native boolean nativeInitJVMTI(int divisor);
 
     private static volatile boolean nativeLibLoaded = false;
+    private static final Map<GTRecipeDefinition, Integer> originalRuntimeDurations = new IdentityHashMap<>();
+    private static final Map<GTRecipe, Integer> normalizedRuntimeDurations = new WeakHashMap<>();
+    private static final Map<String, Integer> runtimeFixLogCounts = new HashMap<>();
+    private static final Set<LevelChunk> trackedServerChunks = Collections.newSetFromMap(new IdentityHashMap<>());
+    private static volatile boolean runtimeDurationFixEnabled = false;
+    private static boolean runtimeFixFieldsReady = false;
+    private static Field recipeLogicDurationField;
+    private static Field recipeLogicProgressField;
+    private static Field recipeLogicLastRecipeField;
+    private static boolean runtimeFixErrorLogged = false;
     private static Field gtDurationField;
     private static boolean gtDurationReflectFailed;
     private static boolean gtDurationReflectErrorLogged;
@@ -360,6 +379,137 @@ public class GTOCutCorners {
 
     // ======================== main ========================
 
+    /**
+     * GTOCore 0.6.0 caches runtime GTRecipe copies (including their duration) when its native
+     * recipe database is built. Those copies can predate the definition patch and keep the
+     * original duration even though GTRecipe.definition.duration is already shortened.
+     * Remember the original definition durations before nativeMassPatch mutates them.
+     */
+    private static void captureOriginalRuntimeDurations(Collection<GTRecipeDefinition> recipes) {
+        int captured = 0;
+        for (GTRecipeDefinition r : recipes) {
+            try {
+                if (r.duration > 1 && r.getOutputEUt() <= 0 && !isExcluded(r)) {
+                    if (originalRuntimeDurations.putIfAbsent(r, r.duration) == null) captured++;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        jlog("[RUNTIME] captured original durations for " + originalRuntimeDurations.size() + " eligible recipes (+" + captured + ")");
+    }
+
+    private static boolean initRuntimeFixFields() {
+        if (runtimeFixFieldsReady) return true;
+        try {
+            Field f = RecipeLogic.class.getDeclaredField("duration");
+            f.setAccessible(true);
+            Field p = RecipeLogic.class.getDeclaredField("progress");
+            p.setAccessible(true);
+            Field l = RecipeLogic.class.getDeclaredField("lastRecipe");
+            l.setAccessible(true);
+            recipeLogicDurationField = f;
+            recipeLogicProgressField = p;
+            recipeLogicLastRecipeField = l;
+            runtimeFixFieldsReady = true;
+            return true;
+        } catch (Throwable t) {
+            if (!runtimeFixErrorLogged) {
+                runtimeFixErrorLogged = true;
+                jlog("[RUNTIME] reflection setup failed: " + t);
+            }
+            return false;
+        }
+    }
+
+    private static void normalizeActiveRuntimeRecipe(Object logic) {
+        try {
+            GTRecipe recipe = (GTRecipe) recipeLogicLastRecipeField.get(logic);
+            if (recipe == null || recipe.definition == null) return;
+            Integer origBox = originalRuntimeDurations.get(recipe.definition);
+            if (origBox == null) return;
+            int orig = origBox;
+            int current = recipe.duration;
+            int divisor = Math.max(1, config.speedDivisor);
+            int patched = config.oneTickMode ? 1 : Math.max(1, orig / divisor);
+            if (current <= patched) return;
+            Integer doneBox = normalizedRuntimeDurations.get(recipe);
+            if (doneBox != null && doneBox == current) return;
+
+            int desired;
+            if (config.oneTickMode) {
+                desired = 1;
+            } else if (current == orig) {
+                desired = patched;
+            } else {
+                // The runtime copy was already changed by a machine modifier (overclock,
+                // parallel, etc.) on top of the stale original duration. Apply the divisor
+                // to that modified duration instead of discarding the machine's change.
+                desired = Math.max(1, current / divisor);
+            }
+            if (desired >= current) return;
+
+            int progress = recipeLogicProgressField.getInt(logic);
+            recipe.duration = desired;
+            recipeLogicDurationField.setInt(logic, desired);
+            normalizedRuntimeDurations.put(recipe, desired);
+            String key = recipe.definition.id + "|" + orig + "->" + desired;
+            int seen = runtimeFixLogCounts.getOrDefault(key, 0);
+            if (seen < 3) {
+                runtimeFixLogCounts.put(key, seen + 1);
+                jlog("[RUNTIME] corrected " + recipe.definition.id + " runtime " + current + " -> " + desired
+                    + " (logicDuration=" + recipeLogicDurationField.getInt(logic) + ", progress=" + progress
+                    + ", progressAt=" + System.currentTimeMillis() + ")");
+            }
+        } catch (Throwable t) {
+            if (!runtimeFixErrorLogged) {
+                runtimeFixErrorLogged = true;
+                jlog("[RUNTIME] correction failed: " + t);
+            }
+        }
+    }
+
+    @SubscribeEvent
+    public void onChunkLoad(ChunkEvent.Load event) {
+        if (event.getLevel() instanceof ServerLevel && event.getChunk() instanceof LevelChunk chunk) {
+            trackedServerChunks.add(chunk);
+        }
+    }
+
+    @SubscribeEvent
+    public void onChunkUnload(ChunkEvent.Unload event) {
+        if (event.getChunk() instanceof LevelChunk chunk) {
+            trackedServerChunks.remove(chunk);
+        }
+    }
+
+    @SubscribeEvent
+    public void onServerStopped(ServerStoppedEvent event) {
+        runtimeDurationFixEnabled = false;
+        trackedServerChunks.clear();
+    }
+
+    @SubscribeEvent
+    public void onServerTick(TickEvent.ServerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || !runtimeDurationFixEnabled || originalRuntimeDurations.isEmpty()) return;
+        if (!initRuntimeFixFields()) return;
+        try {
+            for (LevelChunk chunk : trackedServerChunks) {
+                for (BlockEntity be : chunk.getBlockEntities().values()) {
+                    if (!(be instanceof MetaMachineBlockEntity metaBE)) continue;
+                    Object machine = metaBE.metaMachine;
+                    if (!(machine instanceof IRecipeLogicMachine logicMachine)) continue;
+                    Object logic = logicMachine.getRecipeLogic();
+                    if (logic != null) normalizeActiveRuntimeRecipe(logic);
+                }
+            }
+        } catch (Throwable t) {
+            if (!runtimeFixErrorLogged) {
+                runtimeFixErrorLogged = true;
+                jlog("[RUNTIME] scan failed: " + t);
+            }
+        }
+    }
+
     private static void loadAndPatch(ServerLevel level) {
         jlog("=== START ===");
         try {
@@ -443,6 +593,7 @@ public class GTOCutCorners {
                     jlog("Got " + recipes.size() + " GT recipes");
                 }
                 if (config.patchGTMass) {
+                    captureOriginalRuntimeDurations(recipes);
                     if (nativeLoaded) {
                         try {
                             massResult = nativeMassPatch(divisor);
@@ -458,6 +609,11 @@ public class GTOCutCorners {
                         int fallback = patchGTJava(recipes);
                         jlog("Java fallback patched " + fallback + " GT recipes");
                         massResult = fallback;
+                    }
+                    if (massResult >= 0 && (config.oneTickMode || Math.max(1, config.speedDivisor) > 1)) {
+                        runtimeDurationFixEnabled = true;
+                        jlog("[RUNTIME] runtime duration correction armed: originalDefs=" + originalRuntimeDurations.size()
+                            + " divisor=" + divisor + " oneTick=" + config.oneTickMode);
                     }
                 }
             }
