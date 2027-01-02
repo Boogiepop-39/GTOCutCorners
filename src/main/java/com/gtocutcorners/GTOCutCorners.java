@@ -14,6 +14,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.crafting.*;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraftforge.common.MinecraftForge;
@@ -29,12 +30,17 @@ import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
 import net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
 import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.network.NetworkEvent;
+import net.minecraftforge.network.NetworkRegistry;
+import net.minecraftforge.network.PacketDistributor;
+import net.minecraftforge.network.simple.SimpleChannel;
 
 import java.io.*;
 import java.lang.reflect.*;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 @Mod(GTOCutCorners.MODID)
 public class GTOCutCorners {
@@ -67,8 +73,10 @@ public class GTOCutCorners {
         GTOItems.ITEMS.register(modBus);
         GTOCreativeTabs.TABS.register(modBus);
         MinecraftForge.EVENT_BUS.register(this);
-        modBus.addListener((FMLCommonSetupEvent e) ->
-            jlog("[GTO] FMLCommonSetupEvent: speed patcher active; GTO-internal addon content is disabled on 0.6.0"));
+        modBus.addListener((FMLCommonSetupEvent e) -> {
+            jlog("[GTO] FMLCommonSetupEvent: speed patcher active; GTO-internal addon content is disabled on 0.6.0");
+            registerDisplaySync();
+        });
         modBus.addListener((FMLClientSetupEvent e) -> GTOCLang.registerDynamic());
     }
 
@@ -104,8 +112,11 @@ public class GTOCutCorners {
 
     @SubscribeEvent
     public void onPlayerLogin(PlayerEvent.PlayerLoggedInEvent event) {
-        if (patchDone.get()) return;
         if (!(event.getEntity() instanceof ServerPlayer player)) return;
+        if (patchDone.get()) {
+            sendDisplayConfig(player);
+            return;
+        }
         if (!patchStarted.compareAndSet(false, true)) return;
         ServerLevel level = player.serverLevel();
         jlog("=== Server-start patch missed; patching on first login (background) ===");
@@ -116,6 +127,8 @@ public class GTOCutCorners {
                 jlog("Login patch failed: " + t);
             } finally {
                 patchDone.set(true);
+                MinecraftServer server = player.getServer();
+                if (server != null) server.execute(() -> sendDisplayConfig(player));
             }
         }, "GTOCutCorners-Patcher").start();
     }
@@ -158,6 +171,15 @@ public class GTOCutCorners {
     private static Field recipeLogicProgressField;
     private static Field recipeLogicLastRecipeField;
     private static boolean runtimeFixErrorLogged = false;
+    private static final SimpleChannel DISPLAY_CHANNEL = NetworkRegistry.ChannelBuilder
+        .named(new ResourceLocation(MODID, "display_sync"))
+        .networkProtocolVersion(() -> "1")
+        .clientAcceptedVersions("1"::equals)
+        .serverAcceptedVersions("1"::equals)
+        .simpleChannel();
+    private static boolean displayMessageRegistered = false;
+    private static boolean displaySyncErrorLogged = false;
+    private static boolean displaySyncRegisteredLogged = false;
     private static Field gtDurationField;
     private static boolean gtDurationReflectFailed;
     private static boolean gtDurationReflectErrorLogged;
@@ -507,6 +529,108 @@ public class GTOCutCorners {
                 runtimeFixErrorLogged = true;
                 jlog("[RUNTIME] scan failed: " + t);
             }
+        }
+    }
+
+    private static synchronized void registerDisplaySync() {
+        if (displayMessageRegistered) return;
+        try {
+            DISPLAY_CHANNEL.registerMessage(0, DisplaySyncMessage.class,
+                DisplaySyncMessage::encode, DisplaySyncMessage::decode, DisplaySyncMessage::handle);
+            displayMessageRegistered = true;
+            if (!displaySyncRegisteredLogged) {
+                displaySyncRegisteredLogged = true;
+                jlog("[DISPLAY] recipe display sync channel registered (protocol 1)");
+            }
+        } catch (Throwable t) {
+            if (!displaySyncErrorLogged) {
+                displaySyncErrorLogged = true;
+                jlog("[DISPLAY] channel registration failed: " + t);
+            }
+        }
+    }
+
+    private static void sendDisplayConfig(ServerPlayer player) {
+        if (!displayMessageRegistered) return;
+        boolean enabled = runtimeDurationFixEnabled && config.patchGT && config.patchGTMass;
+        int divisor = config.oneTickMode ? 1 : Math.max(1, config.speedDivisor);
+        try {
+            DISPLAY_CHANNEL.send(PacketDistributor.PLAYER.with(() -> player),
+                new DisplaySyncMessage(enabled, divisor, config.oneTickMode));
+            jlog("[DISPLAY] sent recipe display config to " + player.getGameProfile().getName()
+                + ": enabled=" + enabled + " divisor=" + divisor + " oneTick=" + config.oneTickMode);
+        } catch (Throwable t) {
+            if (!displaySyncErrorLogged) {
+                displaySyncErrorLogged = true;
+                jlog("[DISPLAY] send failed: " + t);
+            }
+        }
+    }
+
+    /**
+     * EMI renders durations from the client's local GTRecipeDefinition objects. A dedicated
+     * server patches only its own copies, so a pure remote client keeps showing original times.
+     * The server therefore sends its effective divisor on login and the client re-targets its
+     * own definitions from the snapshotted originals. This only changes local display data.
+     */
+    private static synchronized void applyClientDisplay(boolean enabled, int divisor, boolean oneTick) {
+        try {
+            if (enabled && originalRuntimeDurations.isEmpty()) {
+                int snapshot = 0;
+                for (GTRecipeDefinition r : GTRecipeDefinition.RECIPES.values()) {
+                    try {
+                        if (r.duration > 1 && r.getOutputEUt() <= 0 && !isExcluded(r)
+                            && originalRuntimeDurations.putIfAbsent(r, r.duration) == null) snapshot++;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                jlog("[DISPLAY] client original definitions snapshotted: " + snapshot);
+            }
+            int changed = 0;
+            int div = Math.max(1, divisor);
+            for (Map.Entry<GTRecipeDefinition, Integer> en : originalRuntimeDurations.entrySet()) {
+                GTRecipeDefinition r = en.getKey();
+                int orig = en.getValue();
+                int target = enabled ? (oneTick ? 1 : Math.max(1, orig / div)) : orig;
+                if (r.duration != target && writeGtDuration(r, target)) {
+                    changed++;
+                }
+            }
+            jlog("[DISPLAY] applied server recipe display config: enabled=" + enabled + " divisor=" + div
+                + " oneTick=" + oneTick + " eligible=" + originalRuntimeDurations.size() + " changed=" + changed);
+        } catch (Throwable t) {
+            if (!displaySyncErrorLogged) {
+                displaySyncErrorLogged = true;
+                jlog("[DISPLAY] apply failed: " + t);
+            }
+        }
+    }
+
+    public static final class DisplaySyncMessage {
+        private final boolean enabled;
+        private final int divisor;
+        private final boolean oneTick;
+
+        public DisplaySyncMessage(boolean enabled, int divisor, boolean oneTick) {
+            this.enabled = enabled;
+            this.divisor = divisor;
+            this.oneTick = oneTick;
+        }
+
+        public void encode(FriendlyByteBuf buf) {
+            buf.writeBoolean(enabled);
+            buf.writeInt(divisor);
+            buf.writeBoolean(oneTick);
+        }
+
+        public static DisplaySyncMessage decode(FriendlyByteBuf buf) {
+            return new DisplaySyncMessage(buf.readBoolean(), buf.readInt(), buf.readBoolean());
+        }
+
+        public void handle(Supplier<NetworkEvent.Context> ctxSupplier) {
+            NetworkEvent.Context ctx = ctxSupplier.get();
+            ctx.enqueueWork(() -> applyClientDisplay(enabled, divisor, oneTick));
+            ctx.setPacketHandled(true);
         }
     }
 
